@@ -215,17 +215,13 @@ def _copy_cell_style(source_cell, target_cell):
         target_cell.number_format = source_cell.number_format
 
 
-def create_individual_po_excel(
+def write_formatted_template_excel(
     template_path: str,
-    po_number: str,
-    order_rows: List[List[Any]],
-    lookup_dict: Dict[str, Dict[str, Any]],
-    supplier_remark: str,
-    run_date: date,
-) -> Tuple[bytes, List[str]]:
+    formatted_rows: List[List[Any]],
+) -> bytes:
     """
-    Populates a copy of COM-10310.xlsx for a single PO and returns
-    (excel_bytes, list_of_unmatched_suffixes).
+    Populates a copy of COM-10310.xlsx with pre-built formatted rows
+    (used separately for lgd.xlsx and mined.xlsx).
     """
     wb = openpyxl.load_workbook(template_path)
     ws = wb.active
@@ -235,45 +231,7 @@ def create_individual_po_excel(
     if ws.max_row > 1:
         ws.delete_rows(2, ws.max_row - 1)
 
-    exp_del_str = (run_date + timedelta(days=16)).strftime("%d/%m/%y")
-    prd_del_str = (run_date + timedelta(days=14)).strftime("%d/%m/%y")
-
-    unmatched_suffixes: List[str] = []
-
-    for idx, row in enumerate(order_rows, start=2):
-        suffix = str(row[3]).strip()      # Cust. ref
-        qty_raw = str(row[6]).strip()     # Qty ordered
-
-        try:
-            ent_qty: Any = int(float(qty_raw.replace(",", ".")))
-        except ValueError:
-            ent_qty = qty_raw
-
-        match = lookup_dict.get(suffix)
-        if match:
-            style_no = match["style_no"]
-            dsg_size = match["dsg_size"]
-        else:
-            style_no = ""
-            dsg_size = None
-            if suffix not in unmatched_suffixes:
-                unmatched_suffixes.append(suffix)
-
-        order_type = determine_order_type(style_no)
-        cust_cd = determine_cust_cd(supplier_remark, style_no)
-
-        output_values = [
-            order_type,                         # Order Type
-            cust_cd,                            # Cust Cd
-            po_number,                          # PO_ Number
-            exp_del_str,                        # Exp Del Date (DD/MM/YY)
-            prd_del_str,                        # Prd Del Date  (DD/MM/YY)
-            style_no if style_no else None,     # Design Cd (blank if suffix not found)
-            suffix,                             # Suffix
-            dsg_size,                           # Size (blank if suffix not found or empty)
-            ent_qty,                            # Ent Qty
-        ]
-
+    for idx, output_values in enumerate(formatted_rows, start=2):
         for col_idx, val in enumerate(output_values, start=1):
             cell = ws.cell(row=idx, column=col_idx, value=val)
             if col_idx <= len(sample_styles):
@@ -281,7 +239,7 @@ def create_individual_po_excel(
 
     output_buf = io.BytesIO()
     wb.save(output_buf)
-    return output_buf.getvalue(), unmatched_suffixes
+    return output_buf.getvalue()
 
 
 def create_combined_excel(all_rows: List[List[Any]]) -> bytes:
@@ -328,8 +286,9 @@ def process_orders_to_zip(
     """
     Main orchestrator:
     - Validates template & loads Suffix lookup table
-    - Processes each PDF into combined rows + individual formatted Excel file
-    - Bundles everything into a ZIP archive and returns (zip_bytes, report_summary)
+    - Combines raw rows across all PDFs into Combined_Orders.xlsx
+    - Splits formatted rows into lgd.xlsx (Design Cd starts with 'L-') and mined.xlsx (all others)
+    - Bundles all 3 Excel files into a ZIP archive and returns (zip_bytes, report_summary)
     """
     if not os.path.exists(template_path):
         raise FileNotFoundError(
@@ -338,9 +297,12 @@ def process_orders_to_zip(
 
     lookup_dict = load_suffix_lookup(lookup_file)
     run_date = date.today()
+    exp_del_str = (run_date + timedelta(days=16)).strftime("%d/%m/%y")
+    prd_del_str = (run_date + timedelta(days=14)).strftime("%d/%m/%y")
 
     all_combined_rows: List[List[Any]] = []
-    individual_files: Dict[str, bytes] = {}
+    lgd_rows: List[List[Any]] = []
+    mined_rows: List[List[Any]] = []
     errors: List[str] = []
     warnings: List[str] = []
     processed_summary: List[Dict[str, Any]] = []
@@ -350,17 +312,50 @@ def process_orders_to_zip(
             po_number, order_rows, supplier_remark = extract_order_rows_from_pdf(pdf_bytes, filename)
             all_combined_rows.extend(order_rows)
 
-            ind_excel_bytes, unmatched_suffixes = create_individual_po_excel(
-                template_path=template_path,
-                po_number=po_number,
-                order_rows=order_rows,
-                lookup_dict=lookup_dict,
-                supplier_remark=supplier_remark,
-                run_date=run_date,
-            )
+            unmatched_suffixes: List[str] = []
+            po_lgd_count = 0
+            po_mined_count = 0
 
-            out_name = f"{po_number}.xlsx"
-            individual_files[out_name] = ind_excel_bytes
+            for row in order_rows:
+                suffix = str(row[3]).strip()      # Cust. ref
+                qty_raw = str(row[6]).strip()     # Qty ordered
+
+                try:
+                    ent_qty: Any = int(float(qty_raw.replace(",", ".")))
+                except ValueError:
+                    ent_qty = qty_raw
+
+                match = lookup_dict.get(suffix)
+                if match:
+                    style_no = match["style_no"]
+                    dsg_size = match["dsg_size"]
+                else:
+                    style_no = ""
+                    dsg_size = None
+                    if suffix not in unmatched_suffixes:
+                        unmatched_suffixes.append(suffix)
+
+                order_type = determine_order_type(style_no)
+                cust_cd = determine_cust_cd(supplier_remark, style_no)
+
+                output_values = [
+                    order_type,                         # Order Type
+                    cust_cd,                            # Cust Cd
+                    po_number,                          # PO_ Number
+                    exp_del_str,                        # Exp Del Date (DD/MM/YY)
+                    prd_del_str,                        # Prd Del Date (DD/MM/YY)
+                    style_no if style_no else None,     # Design Cd (blank if suffix not found)
+                    suffix,                             # Suffix
+                    dsg_size,                           # Size (blank if suffix not found or empty)
+                    ent_qty,                            # Ent Qty
+                ]
+
+                if style_no.upper().startswith("L-"):
+                    lgd_rows.append(output_values)
+                    po_lgd_count += 1
+                else:
+                    mined_rows.append(output_values)
+                    po_mined_count += 1
 
             if unmatched_suffixes:
                 warnings.append(
@@ -373,9 +368,10 @@ def process_orders_to_zip(
                     "PDF File": filename,
                     "PO Number": po_number,
                     "Rows Extracted": len(order_rows),
+                    "LGD Rows": po_lgd_count,
+                    "Mined Rows": po_mined_count,
                     "Supplier Remark": supplier_remark or "(Blank)",
                     "Unmatched Suffixes": len(unmatched_suffixes),
-                    "Output File": out_name,
                 }
             )
         except Exception as exc:
@@ -385,17 +381,21 @@ def process_orders_to_zip(
         raise ValueError("No valid order rows were extracted from any uploaded PDF.")
 
     combined_excel_bytes = create_combined_excel(all_combined_rows)
+    lgd_excel_bytes = write_formatted_template_excel(template_path, lgd_rows)
+    mined_excel_bytes = write_formatted_template_excel(template_path, mined_rows)
 
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("Combined_Orders.xlsx", combined_excel_bytes)
-        for excel_name, excel_bytes in individual_files.items():
-            zf.writestr(excel_name, excel_bytes)
+        zf.writestr("lgd.xlsx", lgd_excel_bytes)
+        zf.writestr("mined.xlsx", mined_excel_bytes)
 
     report_summary = {
         "total_pdfs": len(uploaded_pdfs),
         "successful_pdfs": len(processed_summary),
         "total_rows": len(all_combined_rows),
+        "lgd_rows": len(lgd_rows),
+        "mined_rows": len(mined_rows),
         "lookup_entries": len(lookup_dict),
         "details": processed_summary,
         "warnings": warnings,

@@ -16,7 +16,7 @@ st.set_page_config(
 st.title("PO PDF Extractor & Format Generator")
 st.caption(
     "Upload one or more PO PDFs along with the Suffix Style Lookup Excel file to generate "
-    "the combined master Excel and individual PO format files in a ZIP archive."
+    "the combined master Excel, LGD Excel, and Mined Excel files in a ZIP archive."
 )
 
 # Verify template availability in project directory
@@ -72,7 +72,7 @@ if st.button("Generate Output ZIP", type="primary", disabled=not (uploaded_pdfs 
             m1.metric("PDFs Processed", f"{summary['successful_pdfs']} / {summary['total_pdfs']}")
             m2.metric("Total Order Rows", summary["total_rows"])
             m3.metric("Lookup Suffixes Loaded", summary["lookup_entries"])
-            m4.metric("Individual Files Created", summary["successful_pdfs"])
+            m4.metric("LGD / Mined Rows", f"{summary['lgd_rows']} / {summary['mined_rows']}")
 
             if summary["details"]:
                 st.subheader("Processed PO Summary")
