@@ -14,7 +14,7 @@ Processing purchase orders manually takes hours of repetitive copy-pasting—rea
 This tool automates the entire workflow in a few clicks:
 
 * Reads one or multiple PO PDF files at the same time.
-* Extracts every order line item and supplier remark automatically.
+* Extracts every order line item and supplier remark automatically, including PDFs that omit optional columns like `Version art.`.
 * Looks up the matching **Style No** and **Design Size** using the item's **Suffix**.
 * Applies order classification, customer code, and delivery date rules automatically.
 * Bundles **3 consolidated Excel files** into a single ZIP download:
@@ -33,8 +33,9 @@ This tool automates the entire workflow in a few clicks:
 +-----------------+-----------------+       +-----------------+-----------------+
                   |                                           |
                   v                                           v
-   [ Extract PO Number, Table Rows, ]        [ Build Dictionary Keyed by Suffix ]
-   [    and Supplier Remarks        ]        [   -> Style No & Design Size       ]
+   [ Extract PO Number, Dynamic     ]        [ Build Dictionary Keyed by Suffix ]
+   [ Table Header Map, Rows &       ]        [   -> Style No & Design Size       ]
+   [ Supplier Remarks               ]        +-----------------+-----------------+
                   |                                           |
                   +---------------------+---------------------+
                                         |
@@ -71,7 +72,8 @@ This tool automates the entire workflow in a few clicks:
 1. **File Upload (`app.py`)**: The user uploads one or more PO PDFs and one Suffix Style Lookup Excel file (`.xlsx` or `.xlsm`). The app verifies that the formatting template (`COM-10310.xlsx`) exists in the project folder.
 2. **PDF Parsing (`report_generator.py`)**:
 * **PO Number**: Extracted from the PDF file name (any sequence of 6+ digits) or from the PDF's first-page header (`Orders n°` / `Commande n°`).
-* **Line Items**: Every page is scanned for order tables, capturing rows that begin with a numeric line number (e.g., `10`, `20`, `30`) across 12 data columns.
+* **Dynamic Table Header Mapping**: Scans every page's tables via `pdfplumber` for the header row containing `Ref. frn` and `Cust. ref`, maps column indices dynamically, and reuses that map across continuation pages. Optional columns (such as `Version art.`) are handled gracefully and left blank if absent.
+* **Line Items**: Captures every row whose mapped `L` column contains a numeric line number (e.g., `10`, `20`, `30`).
 * **Supplier Remark**: Extracted from the last page under `"Supplier's remark"` or `"Remarques fournisseur"`.
 
 
@@ -81,7 +83,7 @@ This tool automates the entire workflow in a few clicks:
 
 
 4. **Excel Generation (3 Output Files)**:
-* **`Combined_Orders.xlsx`**: Compiles all raw extracted line items from every uploaded PDF into one master table untouched.
+* **`Combined_Orders.xlsx`**: Compiles all raw extracted line items from every uploaded PDF into one master table using a standardized 13-column schema (`PO Number` + the 12 order columns).
 * **`lgd.xlsx`**: Combines all formatted rows across all PDFs whose `Design Cd` starts with `L-` and formats them using row 2 styles from `COM-10310.xlsx`.
 * **`mined.xlsx`**: Combines all remaining formatted rows across all PDFs (where `Design Cd` does not start with `L-`) using row 2 styles from `COM-10310.xlsx`.
 
@@ -95,7 +97,7 @@ This tool automates the entire workflow in a few clicks:
 | File | Role |
 | --- | --- |
 | `app.py` | The Streamlit web interface that handles file uploads, displays metrics/warnings, and provides the ZIP download button. |
-| `report_generator.py` | The core backend engine responsible for PDF parsing, Excel lookup matching, business rule logic, LGD/Mined splitting, styling, and ZIP creation. |
+| `report_generator.py` | The core backend engine responsible for dynamic PDF table parsing, Excel lookup matching, business rule logic, LGD/Mined splitting, styling, and ZIP creation. |
 | `COM-10310.xlsx` | The base Excel template whose column structure and cell formatting are cloned for `lgd.xlsx` and `mined.xlsx`. |
 | `requirements.txt` | Lists the Python libraries needed to run the app (`streamlit`, `pdfplumber`, `openpyxl`, `pandas`). |
 
@@ -131,7 +133,8 @@ This tool automates the entire workflow in a few clicks:
 
 ### 2. PO PDF Files (`.pdf`)
 
-* Must contain standard structured tables where valid order rows start with a numeric line number (`10`, `20`, etc.) and include at least 12 columns (`L`, `Ref. frn`, `Cust. ref`, `Ean code`, `Supplier label`, `Qty ordered`, `Price per unit`, `Currency`, `Version art.`, `Total weight x qty`, `Total metal weight 1 x qty`, `Metal type 1`).
+* Must contain structured tables with a header row containing at least `Ref. frn` and `Cust. ref`, where valid order rows start with a numeric line number (`10`, `20`, etc.) in the `L` column.
+* Standard supported columns: `L`, `Ref. frn`, `Cust. ref`, `Ean code`, `Supplier label`, `Qty ordered`, `Price per unit`, `Currency`, `Version art.` *(optional)*, `Total weight x qty`, `Total metal weight 1 x qty`, and `Metal type 1`. Any missing optional column defaults to blank in `Combined_Orders.xlsx`.
 
 ---
 
@@ -141,7 +144,7 @@ This tool automates the entire workflow in a few clicks:
 | --- | --- |
 | **Output File Routing** | Rows where `Design Cd` (`Style No`) starts with **`L-`** go to **`lgd.xlsx`**; all other rows go to **`mined.xlsx`**. |
 | **Order Type** | Set to **`XSP`** if `Style No` starts with `L-`; otherwise set to **`SPO`**. |
-| **Cust Cd** (when remark contains `THOFR`) | **`910310`** if `Style No` starts with `L-`; otherwise **`10310`**. |
+| **Cust Cd** (when remark contains `THOFR` or `RETHOBE`) | **`910310`** if `Style No` starts with `L-`; otherwise **`10310`**. |
 | **Cust Cd** (when remark contains `RETOVDE`) | **`910321`** if `Style No` starts with `L-`; otherwise **`10321`**. |
 | **Prd Del Date** | Processing date + **14 days** (`DD/MM/YY`). |
 | **Exp Del Date** | Processing date + **16 days** (`DD/MM/YY`). |
@@ -172,4 +175,6 @@ Make sure `COM-10310.xlsx` is present in the root directory alongside `app.py`.
 streamlit run app.py
 
 ```
+
+
 
