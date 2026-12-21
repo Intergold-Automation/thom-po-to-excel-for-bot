@@ -27,277 +27,6 @@ COMBINED_HEADERS = [
     "Metal type 1",
 ]
 
-from typing import Optional
-
-HEADER_KEYS = [
-    ("line_no", ["l"]),
-    ("ref_frn", ["ref.", "ref"]),
-    ("cust_ref", ["cust.", "cust"]),
-    ("ean_code", ["ean"]),
-    ("supplier_label", ["supplier"]),
-    ("qty_ordered", ["qty"]),
-    ("price_per_unit", ["price"]),
-    ("currency", ["currency"]),
-    ("version_art", ["version"]),
-    ("total_weight", ["total"]),
-    ("total_metal_weight", ["total"]),
-    ("metal_type", ["metal"]),
-]
-
-STOP_KEYWORDS = [
-    "récapitulatif",
-    "recapitulatif",
-    "number of lines",
-    "comments linked",
-    "purchase information",
-    "general information",
-    "supplier's remark",
-    "remarques fournisseur",
-    "ordering instructions",
-    "delivery conditions",
-    "company thom",
-]
-
-
-def _group_words_into_lines(words: List[Dict[str, Any]], y_tol: float = 3.0) -> List[List[Dict[str, Any]]]:
-    """Groups pdfplumber words into visual horizontal lines sorted top-to-bottom, left-to-right."""
-    if not words:
-        return []
-    sorted_words = sorted(words, key=lambda w: (round(w["top"], 1), w["x0"]))
-    lines: List[List[Dict[str, Any]]] = []
-    current_line = [sorted_words[0]]
-    current_top = sorted_words[0]["top"]
-
-    for w in sorted_words[1:]:
-        if abs(w["top"] - current_top) <= y_tol:
-            current_line.append(w)
-        else:
-            lines.append(sorted(current_line, key=lambda x: x["x0"]))
-            current_line = [w]
-            current_top = w["top"]
-
-    lines.append(sorted(current_line, key=lambda x: x["x0"]))
-    return lines
-
-
-def _detect_table_columns(
-    lines: List[List[Dict[str, Any]]],
-) -> Tuple[Optional[int], List[Tuple[str, float, float]]]:
-    """
-    Finds the table header row and computes (col_name, x_start, x_end) boundaries.
-    Handles optional columns like 'Version art.'.
-    """
-    header_line_idx = None
-    for i, line in enumerate(lines):
-        joined = " ".join(w["text"].lower() for w in line)
-        if ("ref" in joined and "cust" in joined and "ean" in joined) or (
-            "supplier" in joined and "label" in joined and "qty" in joined
-        ):
-            header_line_idx = i
-            break
-
-    if header_line_idx is None:
-        return None, []
-
-    # Collect header words across the header line and up to 2 wrapped sub-lines
-    # (stop early if we hit the first numeric line item)
-    header_words = list(lines[header_line_idx])
-    last_header_idx = header_line_idx
-    for offset in (1, 2):
-        idx = header_line_idx + offset
-        if idx >= len(lines):
-            break
-        first_txt = lines[idx][0]["text"].strip()
-        if first_txt.isdigit() and int(first_txt) % 10 == 0:
-            break
-        line_text = " ".join(w["text"].lower() for w in lines[idx])
-        if any(k in line_text for k in ["qty", "ordered", "unit", "weight", "metal", "type", "art.", "ref", "code", "label"]):
-            header_words.extend(lines[idx])
-            last_header_idx = idx
-        else:
-            break
-
-    # Identify column anchors from the top header line first
-    anchors: List[Tuple[str, float, float]] = []
-    header_line_words = sorted(lines[header_line_idx], key=lambda w: w["x0"])
-
-    used_indices = set()
-
-    def _find_word(tokens: List[str], after_x: float = -1.0) -> Optional[Tuple[int, Dict[str, Any]]]:
-        for idx, w in enumerate(header_line_words):
-            if idx in used_indices:
-                continue
-            if w["x0"] <= after_x:
-                continue
-            if w["text"].strip().lower() in tokens:
-                return idx, w
-        return None
-
-    # Special handling for 'L' (first column)
-    for col_name, tokens in HEADER_KEYS:
-        if col_name == "total_metal_weight":
-            # Must appear strictly after 'total_weight'
-            prev_x = next((a[1] for a in anchors if a[0] == "total_weight"), -1.0)
-            match = _find_word(tokens, after_x=prev_x)
-        else:
-            match = _find_word(tokens)
-
-        if match:
-            w_idx, w = match
-            used_indices.add(w_idx)
-            anchors.append((col_name, w["x0"], w["x1"]))
-
-    if not anchors:
-        return None, []
-
-    anchors.sort(key=lambda a: a[1])
-
-    # Build continuous [x_start, x_end) intervals using midpoints between adjacent columns
-    boundaries: List[Tuple[str, float, float]] = []
-    for i, (name, x0, x1) in enumerate(anchors):
-        if i == 0:
-            left = 0.0
-        else:
-            prev_x0, prev_x1 = anchors[i - 1][1], anchors[i - 1][2]
-            left = (prev_x1 + x0) / 2 if prev_x1 < x0 else (prev_x0 + x0) / 2
-
-        if i == len(anchors) - 1:
-            right = float("inf")
-        else:
-            next_x0 = anchors[i + 1][1]
-            right = (x1 + next_x0) / 2 if x1 < next_x0 else (x0 + next_x0) / 2
-
-        boundaries.append((name, left, right))
-
-    return last_header_idx, boundaries
-
-
-def _assign_line_to_columns(
-    line: List[Dict[str, Any]],
-    boundaries: List[Tuple[str, float, float]],
-) -> Dict[str, str]:
-    buckets: Dict[str, List[str]] = {name: [] for name, _, _ in boundaries}
-    for w in line:
-        x_mid = (w["x0"] + w["x1"]) / 2
-        assigned = False
-        for name, left, right in boundaries:
-            if left <= x_mid < right:
-                buckets[name].append(w["text"])
-                assigned = True
-                break
-        if not assigned and boundaries:
-            buckets[boundaries[-1][0]].append(w["text"])
-    return {k: " ".join(v).strip() for k, v in buckets.items() if v}
-
-
-def _split_weight_and_metal(row_dict: Dict[str, str]) -> Tuple[str, str]:
-    """Separates merged 'Total metal weight 1 x qty' and 'Metal type 1' values if needed."""
-    raw_mw = row_dict.get("total_metal_weight", "").strip()
-    raw_mt = row_dict.get("metal_type", "").strip()
-
-    if raw_mw and not raw_mt:
-        parts = raw_mw.split()
-        num_parts = [p for p in parts if re.match(r"^\d+([.,]\d+)?$", p)]
-        txt_parts = [p for p in parts if not re.match(r"^\d+([.,]\d+)?$", p)]
-        return " ".join(num_parts), " ".join(txt_parts)
-
-    return raw_mw, raw_mt
-
-
-def extract_order_rows_from_pdf(pdf_bytes: bytes, filename: str) -> Tuple[str, List[List[Any]], str]:
-    """
-    Parses all order line-item rows across all pages of a PO PDF using header-aware
-    word coordinates, prepends PO Number, and returns (po_number, order_rows, supplier_remark).
-    """
-    raw_items: List[Dict[str, str]] = []
-
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        if not pdf.pages:
-            raise ValueError(f"{filename}: PDF has no pages.")
-
-        first_page_text = pdf.pages[0].extract_text() or ""
-        last_page_text = pdf.pages[-1].extract_text() or ""
-
-        po_number = extract_po_number(filename, first_page_text)
-        supplier_remark = extract_supplier_remark(last_page_text)
-
-        active_boundaries: List[Tuple[str, float, float]] = []
-        current_item: Optional[Dict[str, str]] = None
-        stop_parsing = False
-
-        for page in pdf.pages:
-            if stop_parsing:
-                break
-
-            words = page.extract_words(keep_blank_chars=False, use_text_flow=False) or []
-            lines = _group_words_into_lines(words, y_tol=3.0)
-
-            last_header_idx, page_boundaries = _detect_table_columns(lines)
-            if page_boundaries:
-                active_boundaries = page_boundaries
-                start_idx = (last_header_idx or 0) + 1
-            elif active_boundaries:
-                start_idx = 0
-            else:
-                continue
-
-            for line in lines[start_idx:]:
-                line_text_lower = " ".join(w["text"].lower() for w in line)
-                if any(stop_kw in line_text_lower for stop_kw in STOP_KEYWORDS):
-                    stop_parsing = True
-                    break
-
-                # Skip page footers like "1/2"
-                if re.fullmatch(r"\d+\s*/\s*\d+", line_text_lower.strip()):
-                    continue
-
-                cols = _assign_line_to_columns(line, active_boundaries)
-                if not cols:
-                    continue
-
-                line_no = cols.get("line_no", "").strip()
-                if line_no.isdigit():
-                    if current_item is not None:
-                        raw_items.append(current_item)
-                    current_item = dict(cols)
-                elif current_item is not None:
-                    # Merge wrapped/continuation lines into the current order row
-                    for col_name, text in cols.items():
-                        if col_name == "line_no" or not text:
-                            continue
-                        if col_name in current_item and current_item[col_name]:
-                            joiner = "\n" if col_name in ("ref_frn", "cust_ref", "ean_code") else " "
-                            current_item[col_name] = f"{current_item[col_name]}{joiner}{text}"
-                        else:
-                            current_item[col_name] = text
-
-        if current_item is not None:
-            raw_items.append(current_item)
-
-    order_rows: List[List[Any]] = []
-    for item in raw_items:
-        metal_wt, metal_type = _split_weight_and_metal(item)
-        order_rows.append([
-            po_number,
-            _clean_cell_text(item.get("line_no", "")),
-            _clean_cell_text(item.get("ref_frn", ""), join_lines_without_space=True),
-            _clean_cell_text(item.get("cust_ref", ""), join_lines_without_space=True),
-            _clean_cell_text(item.get("ean_code", ""), join_lines_without_space=True),
-            _clean_cell_text(item.get("supplier_label", ""), join_lines_without_space=False),
-            _clean_cell_text(item.get("qty_ordered", ""), join_lines_without_space=True),
-            _clean_cell_text(item.get("price_per_unit", ""), join_lines_without_space=True),
-            _clean_cell_text(item.get("currency", ""), join_lines_without_space=True),
-            _clean_cell_text(item.get("version_art", ""), join_lines_without_space=True),
-            _clean_cell_text(item.get("total_weight", ""), join_lines_without_space=True),
-            _clean_cell_text(metal_wt, join_lines_without_space=True),
-            _clean_cell_text(metal_type, join_lines_without_space=False),
-        ])
-
-    if not order_rows:
-        raise ValueError(f"{filename}: No order line items could be extracted.")
-
-    return po_number, order_rows, supplier_remark
-
 
 def load_suffix_lookup(excel_file) -> Dict[str, Dict[str, Any]]:
     """
@@ -403,6 +132,106 @@ def _clean_cell_text(value: Any, join_lines_without_space: bool = False) -> str:
     return " ".join(part.strip() for part in text.splitlines())
 
 
+def _map_table_headers(header_row: List[Any]) -> Dict[str, int]:
+    """Maps column positions dynamically from the PDF table's header row."""
+    col_map: Dict[str, int] = {}
+    for idx, cell in enumerate(header_row):
+        norm = _clean_cell_text(cell).lower()
+        if not norm:
+            continue
+        if norm == "l":
+            col_map["line_no"] = idx
+        elif "ref. frn" in norm:
+            col_map["ref_frn"] = idx
+        elif "cust. ref" in norm:
+            col_map["cust_ref"] = idx
+        elif "ean code" in norm:
+            col_map["ean_code"] = idx
+        elif "supplier label" in norm:
+            col_map["supplier_label"] = idx
+        elif "qty ordered" in norm:
+            col_map["qty_ordered"] = idx
+        elif "price per unit" in norm:
+            col_map["price_per_unit"] = idx
+        elif "currency" in norm:
+            col_map["currency"] = idx
+        elif "version art" in norm:
+            col_map["version_art"] = idx
+        elif "total metal weight" in norm:
+            col_map["total_metal_weight"] = idx
+        elif "total weight" in norm:
+            col_map["total_weight"] = idx
+        elif "metal type" in norm:
+            col_map["metal_type"] = idx
+    return col_map
+
+
+def _get_col(row: List[Any], col_map: Dict[str, int], key: str, join_lines_without_space: bool = False) -> str:
+    idx = col_map.get(key)
+    if idx is None or idx >= len(row):
+        return ""
+    return _clean_cell_text(row[idx], join_lines_without_space=join_lines_without_space)
+
+
+def extract_order_rows_from_pdf(pdf_bytes: bytes, filename: str) -> Tuple[str, List[List[Any]], str]:
+    """
+    Parses order rows using pdfplumber extract_tables() with dynamic header mapping
+    so PDFs missing optional columns (like 'Version art.') still map cleanly.
+    """
+    order_rows: List[List[Any]] = []
+    col_map: Dict[str, int] = {}
+
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        if not pdf.pages:
+            raise ValueError(f"{filename}: PDF has no pages.")
+
+        first_page_text = pdf.pages[0].extract_text() or ""
+        last_page_text = pdf.pages[-1].extract_text() or ""
+
+        po_number = extract_po_number(filename, first_page_text)
+        supplier_remark = extract_supplier_remark(last_page_text)
+
+        for page in pdf.pages:
+            for table in page.extract_tables() or []:
+                for row in table:
+                    if not row:
+                        continue
+
+                    row_text = " ".join(_clean_cell_text(c).lower() for c in row if c)
+                    # Detect and map the header row (reused across continuation pages)
+                    if "ref. frn" in row_text and "cust. ref" in row_text:
+                        col_map = _map_table_headers(row)
+                        continue
+
+                    if not col_map:
+                        continue
+
+                    line_no = _get_col(row, col_map, "line_no")
+                    if not line_no.isdigit():
+                        continue
+
+                    order_rows.append([
+                        po_number,
+                        line_no,
+                        _get_col(row, col_map, "ref_frn", join_lines_without_space=True),
+                        _get_col(row, col_map, "cust_ref", join_lines_without_space=True),
+                        _get_col(row, col_map, "ean_code", join_lines_without_space=True),
+                        _get_col(row, col_map, "supplier_label", join_lines_without_space=False),
+                        _get_col(row, col_map, "qty_ordered", join_lines_without_space=True),
+                        _get_col(row, col_map, "price_per_unit", join_lines_without_space=True),
+                        _get_col(row, col_map, "currency", join_lines_without_space=True),
+                        _get_col(row, col_map, "version_art", join_lines_without_space=True),
+                        _get_col(row, col_map, "total_weight", join_lines_without_space=True),
+                        _get_col(row, col_map, "total_metal_weight", join_lines_without_space=True),
+                        _get_col(row, col_map, "metal_type", join_lines_without_space=False),
+                    ])
+
+    if not order_rows:
+        raise ValueError(f"{filename}: No order line items could be extracted.")
+
+    return po_number, order_rows, supplier_remark
+
+
 def determine_order_type(style_no: str) -> str:
     """Returns 'XSP' if Style No starts with 'L-', otherwise 'SPO'."""
     if style_no and style_no.upper().startswith("L-"):
@@ -418,7 +247,7 @@ def determine_cust_cd(supplier_remark: str, style_no: str) -> Any:
     remark_upper = (supplier_remark or "").upper()
     is_lab_prefix = bool(style_no and style_no.upper().startswith("L-"))
 
-    if "THOFR" in remark_upper:
+    if "THOFR" in remark_upper or "RETHOBE" in remark_upper:
         return "910310" if is_lab_prefix else "10310"
     if "RETOVDE" in remark_upper:
         return "910321" if is_lab_prefix else "10321"
